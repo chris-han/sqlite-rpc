@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sqlite-rpc"
+version = "0.1.0"
+description = "Independent, minimal Python client/server RPC adapter for sharing one native SQLite database across local execution environments (e.g. native Windows and WSL)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Standalone sqlite-rpc contributors" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+sqlite-rpc-server = "sqlite_rpc.server:main"
+
+[tool.setuptools.packages.find]
+include = ["sqlite_rpc*"]
