@@ -12,10 +12,7 @@ No dependency on Semantier, Livingware, Hermes, Core service, or Governance.
 Zero third-party dependencies — stdlib only (`sqlite3`, `socketserver`,
 `socket`, `json`, `threading`).
 
-Status: **draft / unreleased**, produced as part of plan `2026-12-19-semantier-core-local-shared-access-v1`
-(P3.0 reuse audit → P3.1 independent package). Not yet published to PyPI or
-any public index (no authorization requested for that per the governing
-product spec's non-goals).
+Status: [v0.1.0 is released and independently qualified for native Windows/WSL local use](https://github.com/chris-han/sqlite-rpc/releases/tag/v0.1.0). See [the qualification record](docs/QUALIFICATION-v0.1.0.md). Not published to PyPI.
 
 ## Why not just use an existing OSS project?
 
@@ -46,8 +43,8 @@ parity claim, no new business state. See the product specification's
 
 ```bash
 pip install -e .          # editable install from this repository
-# or, once packaged:
-pip install sqlite-rpc
+    # or install the independently qualified wheel:
+    pip install https://github.com/chris-han/sqlite-rpc/releases/download/v0.1.0/sqlite_rpc-0.1.0-py3-none-any.whl
 ```
 
 Requires Python 3.10+. No runtime dependencies.
