@@ -54,6 +54,9 @@ Requires Python 3.10+. No runtime dependencies.
 ## Quick start
 
 Server (run once, on the host that owns the database file — e.g. inside WSL):
+the database file must already exist (`sqlite-rpc` refuses to silently
+create one, SR-02) — create it with `sqlite3 /path/to/shared.db 'VACUUM;'`
+or any schema-init step you control before starting the server.
 
 ```bash
 python -m sqlite_rpc.server --database /path/to/shared.db --bind-address 127.0.0.1 --bind-port 5433

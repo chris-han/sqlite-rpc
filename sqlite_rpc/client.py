@@ -22,7 +22,6 @@ silent no-op.
 from __future__ import annotations
 
 import socket
-import time
 import urllib.parse
 import uuid
 from typing import Any, Iterator
@@ -113,17 +112,27 @@ class Connection:
         self._session_id = response.payload["session_id"]
 
     def _roundtrip(self, frame: Frame) -> Frame:
+        is_commit = frame.payload.get("op") == "commit"
         try:
             send_frame(self._sock, frame, max_frame_bytes=self._max_frame_bytes)
             response = recv_frame(self._sock, max_frame_bytes=self._max_frame_bytes)
         except socket.timeout as exc:
-            raise UncertainCommit(
-                "timed out waiting for server response; if this request was "
-                "a commit, its outcome is unknown - reconnect and read "
-                "application state before retrying (SR-08)"
+            if is_commit:
+                raise UncertainCommit(
+                    "timed out waiting for the server's response to COMMIT; "
+                    "its outcome is unknown - reconnect and read application "
+                    "state before deciding whether to retry (SR-08)"
+                ) from exc
+            raise Unreachable(
+                f"timed out waiting for server response to op={frame.payload.get('op')!r}"
             ) from exc
         except (ConnectionError, OSError) as exc:
             raise Unreachable(f"lost connection to sqlite-rpc server: {exc}") from exc
+        if response.protocol_version != protocol.PROTOCOL_VERSION:
+            raise ProtocolIncompatible(
+                f"client speaks protocol_version={protocol.PROTOCOL_VERSION}, "
+                f"server response carried {response.protocol_version}"
+            )
         if response.kind == "error":
             _raise_for_error_frame(response)
         return response

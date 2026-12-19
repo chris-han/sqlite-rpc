@@ -10,6 +10,7 @@ can - matching the production topology these tests qualify).
 from __future__ import annotations
 
 import socket
+import sqlite3
 import threading
 import time
 
@@ -28,6 +29,9 @@ def _free_port() -> int:
 @pytest.fixture()
 def server(tmp_path):
     db_path = str(tmp_path / "test.db")
+    # The server refuses to silently create a missing database file
+    # (SR-02); tests must create it explicitly first.
+    sqlite3.connect(db_path).close()
     config = ServerConfig(
         database=db_path,
         bind_port=_free_port(),
@@ -242,6 +246,7 @@ def test_max_connections_bound_enforced(server):
 
 def test_auth_token_required_when_configured(tmp_path):
     db_path = str(tmp_path / "auth.db")
+    sqlite3.connect(db_path).close()
     config = ServerConfig(database=db_path, bind_port=_free_port(), auth_token="secret123")
     srv = SQLiteRpcServer(config)
     srv.start()
@@ -255,3 +260,51 @@ def test_auth_token_required_when_configured(tmp_path):
         conn.close()
     finally:
         srv.stop()
+
+
+def test_server_refuses_missing_database_file(tmp_path):
+    missing_path = str(tmp_path / "does-not-exist.db")
+    config = ServerConfig(database=missing_path, bind_port=_free_port())
+    srv = SQLiteRpcServer(config)
+    with pytest.raises(FileNotFoundError):
+        srv.start()
+    assert not __import__("os").path.exists(missing_path), (
+        "server.start() must not silently create the configured database (SR-02)"
+    )
+
+
+def test_memory_database_does_not_require_preexisting_file():
+    config = ServerConfig(database=":memory:", bind_port=_free_port())
+    srv = SQLiteRpcServer(config)
+    srv.start()  # must not raise for ":memory:"
+    srv.stop()
+
+
+@pytest.mark.timeout(15)
+def test_idle_reap_and_close_do_not_deadlock_or_crash(server):
+    """Regression test for the cross-thread sqlite3 close bug: opening a
+    connection, leaving it idle past the lease, and letting both the
+    reaper and a concurrent explicit close race must not raise
+    sqlite3.ProgrammingError and must not hang server.stop().
+    """
+    conn = sqlite_rpc.connect(_url(server))
+    conn.cursor().execute("CREATE TABLE IF NOT EXISTS t (v TEXT)")
+    conn.commit()
+    # Let the idle reaper close this session's worker concurrently with
+    # an explicit client-side close attempt.
+    time.sleep(2.8)
+    try:
+        conn.close()  # best-effort; session may already be reaped server-side
+    except sqlite_rpc.SqliteRpcError:
+        pass
+    # server.stop() (called by the fixture teardown) must return promptly,
+    # not hang waiting on a worker thread stuck on a cross-thread sqlite3 call.
+
+
+@pytest.mark.timeout(15)
+def test_server_stop_is_prompt_with_open_sessions(server):
+    conns = [sqlite_rpc.connect(_url(server)) for _ in range(3)]
+    for c in conns:
+        c.cursor().execute("SELECT 1")
+    # Deliberately do not close them; server.stop() (fixture teardown)
+    # must still close every session's worker thread promptly.

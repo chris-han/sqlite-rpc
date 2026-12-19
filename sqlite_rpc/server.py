@@ -5,22 +5,32 @@ Design summary
 - Exactly one server process owns one explicitly configured SQLite file
   (or ":memory:" for tests). Clients never supply their own path (SR-02):
   the server ignores any path a client might try to send and always
-  opens the file given at server construction time.
+  opens the file given at server construction time. The configured file
+  must already exist (unless it is ":memory:"); the server refuses to
+  silently create it (SR-02 "no silent creation").
 - Each accepted TCP connection maps 1:1 to one "logical connection" =
   one native sqlite3.Connection, satisfying SR-04's "logical connection
-  maps to server SQLite connection" requirement, and giving read-your
-  own-writes plus native autocommit/BEGIN semantics for free from the
-  underlying sqlite3 module.
-- SQLite's own threading rule (a connection must only be used from one
-  thread at a time, or opened with check_same_thread=False and
-  externally serialized) is respected by handling each logical
-  connection on its own dedicated worker thread and never sharing a
-  sqlite3.Connection across threads.
+  maps to server SQLite connection" requirement.
+- Every DML statement that is not already inside a transaction is wrapped
+  in an explicit `BEGIN IMMEDIATE` before executing, because this server
+  opens sqlite3 with isolation_level=None (manual transaction control) to
+  drive commit/rollback/isolation explicitly rather than relying on
+  sqlite3's own implicit-transaction heuristics. Plain SELECTs are left
+  outside any implicit write transaction. This is what makes `rollback()`
+  able to undo a preceding `INSERT`/`UPDATE`/`DELETE` (SR-04).
+- SQLite's own threading rule (a connection must only be used from the
+  thread that created it, when check_same_thread=True) is enforced by
+  giving every logical connection its own single-threaded worker: all
+  SQL operations for a session - including the close triggered by idle
+  lease expiry or server shutdown - run on that one worker thread via a
+  small command queue. Request-handling threads and the reaper thread
+  never touch a session's sqlite3.Connection directly; they only post
+  commands to its queue and wait for the result.
 - Idle lease: if a logical connection sends nothing for
-  `idle_timeout_seconds`, the server closes it, rolling back any
-  uncommitted transaction (sqlite3 does this automatically on
-  connection.close()), satisfying SR-04's disconnect/lease-expiry
-  cleanup requirement.
+  `idle_timeout_seconds`, the server closes it on its own worker thread,
+  rolling back any uncommitted transaction (sqlite3 does this
+  automatically on connection.close()), satisfying SR-04's
+  disconnect/lease-expiry cleanup requirement.
 - Restricted operations (SR-02, SR-07, protocol notes): ATTACH DATABASE,
   extension loading (enable_load_extension), and PRAGMA statements that
   have filesystem side effects beyond the configured file are rejected
@@ -31,6 +41,8 @@ Design summary
 from __future__ import annotations
 
 import logging
+import os
+import queue
 import re
 import socket
 import socketserver
@@ -39,7 +51,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from typing import Any, Callable
 
 from sqlite_rpc import protocol
 from sqlite_rpc.protocol import Frame, recv_frame, send_frame
@@ -54,6 +66,21 @@ _RESTRICTED_PRAGMA_PATTERN = re.compile(
     r"temp_store_directory|data_store_directory)\b",
     re.IGNORECASE,
 )
+# Filesystem-affecting statements beyond ATTACH/DETACH and the restricted
+# PRAGMAs above: VACUUM INTO writes an arbitrary second file, and
+# RESTORE/BACKUP-style statements are not part of standard SQL so they
+# are not handled here, but VACUUM INTO is a real sqlite3-supported
+# footgun worth closing explicitly (SR-02 "no arbitrary ... filesystem
+# operations").
+_RESTRICTED_VACUUM_INTO_PATTERN = re.compile(
+    r"^\s*VACUUM\b.*\bINTO\b", re.IGNORECASE | re.DOTALL
+)
+_DML_PREFIX_PATTERN = re.compile(
+    r"^\s*(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE
+)
+_DDL_PREFIX_PATTERN = re.compile(
+    r"^\s*(CREATE|DROP|ALTER)\b", re.IGNORECASE
+)
 
 
 @dataclass
@@ -66,16 +93,11 @@ class ServerConfig:
     max_connections: int = 32
     max_frame_bytes: int = 64 * 1024 * 1024
     busy_timeout_ms: int = 5000
-
-
-@dataclass
-class _Session:
-    session_id: str
-    conn: sqlite3.Connection
-    cursors: dict = field(default_factory=dict)
-    last_active: float = field(default_factory=time.monotonic)
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    in_transaction_since: float | None = None
+    # Command-queue round-trip timeout between a request-handling/reaper
+    # thread and a session's dedicated SQLite worker thread. This is an
+    # internal same-process handoff, not network latency, so it should
+    # only ever be hit if a worker thread is stuck.
+    worker_command_timeout_seconds: float = 30.0
 
 
 def _check_restricted(sql: str) -> None:
@@ -91,6 +113,98 @@ def _check_restricted(sql: str) -> None:
             "This PRAGMA has filesystem-affecting or unsupported semantics "
             "over RPC and is restricted."
         )
+    if _RESTRICTED_VACUUM_INTO_PATTERN.search(sql):
+        raise RestrictedOperation(
+            "VACUUM INTO writes an additional file outside the configured "
+            "database and is restricted (SR-02)."
+        )
+
+
+class _SessionWorker:
+    """Owns exactly one sqlite3.Connection and runs every operation on it
+    from a single dedicated thread, so SQLite's check_same_thread rule is
+    never violated no matter which thread (a request handler, the idle
+    reaper, or server.stop()) needs work done against this connection.
+
+    Callers submit a zero-arg callable via `call()` and block for its
+    result (or exception) via a per-command Queue(maxsize=1); the worker
+    thread itself never blocks on anything but its own command queue.
+    """
+
+    def __init__(self, session_id: str, conn: sqlite3.Connection, command_timeout: float):
+        self.session_id = session_id
+        self.conn = conn
+        self.cursors: dict[str, sqlite3.Cursor] = {}
+        self.last_active = time.monotonic()
+        self.in_transaction_since: float | None = None
+        self._command_timeout = command_timeout
+        self._inbox: queue.Queue[tuple[Callable[[], Any], "queue.Queue[tuple[bool, Any]]"]] = queue.Queue()
+        self._closed = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name=f"sqlite-rpc-session-{session_id[:8]}", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            fn, result_box = self._inbox.get()
+            if fn is None:  # sentinel: stop the worker loop
+                result_box.put((True, None))
+                return
+            try:
+                value = fn()
+                result_box.put((True, value))
+            except BaseException as exc:  # noqa: BLE001 - re-raised in caller's thread
+                result_box.put((False, exc))
+
+    def call(self, fn: Callable[[], Any]) -> Any:
+        if self._closed.is_set():
+            from sqlite_rpc.errors import ConnectionExpired
+
+            raise ConnectionExpired(f"session {self.session_id!r} worker is already closed")
+        result_box: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
+        self._inbox.put((fn, result_box))
+        try:
+            ok, value = result_box.get(timeout=self._command_timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(
+                f"session {self.session_id!r} worker did not respond within "
+                f"{self._command_timeout}s"
+            ) from exc
+        if ok:
+            return value
+        raise value
+
+    def close(self) -> None:
+        """Close the underlying connection from its own worker thread,
+        then stop the worker loop. Rolls back any uncommitted transaction
+        as a side effect of sqlite3.Connection.close(). Safe to call more
+        than once or concurrently; only the first call actually closes.
+        """
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        result_box: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
+
+        def _do_close() -> None:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                logger.exception("error closing session %s", self.session_id)
+
+        self._inbox.put((_do_close, result_box))
+        try:
+            result_box.get(timeout=self._command_timeout)
+        except queue.Empty:
+            logger.warning(
+                "session %s worker did not acknowledge close within %ss; "
+                "abandoning the thread (daemon, will not block process exit)",
+                self.session_id,
+                self._command_timeout,
+            )
+        # Also stop the run loop so the thread exits promptly.
+        stop_box: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
+        self._inbox.put((None, stop_box))
 
 
 class SQLiteRpcServer:
@@ -104,7 +218,7 @@ class SQLiteRpcServer:
 
     def __init__(self, config: ServerConfig):
         self.config = config
-        self._sessions: dict[str, _Session] = {}
+        self._sessions: dict[str, _SessionWorker] = {}
         self._sessions_lock = threading.Lock()
         self._tcp_server: socketserver.ThreadingTCPServer | None = None
         self._reaper_thread: threading.Thread | None = None
@@ -113,6 +227,13 @@ class SQLiteRpcServer:
     # -- lifecycle -----------------------------------------------------
 
     def start(self) -> None:
+        if self.config.database != ":memory:" and not os.path.exists(self.config.database):
+            raise FileNotFoundError(
+                f"configured database {self.config.database!r} does not exist. "
+                "sqlite-rpc refuses to silently create a database file (SR-02); "
+                "create it explicitly first (e.g. `sqlite3 <path> 'VACUUM;'` or "
+                "any schema-init step you control) and point the server at it."
+            )
         handler = self._build_handler_class()
         socketserver.ThreadingTCPServer.allow_reuse_address = True
         self._tcp_server = socketserver.ThreadingTCPServer(
@@ -139,9 +260,10 @@ class SQLiteRpcServer:
             self._tcp_server.shutdown()
             self._tcp_server.server_close()
         with self._sessions_lock:
-            for session in self._sessions.values():
-                session.conn.close()
+            workers = list(self._sessions.values())
             self._sessions.clear()
+        for worker in workers:
+            worker.close()  # runs on the worker's own thread, not this one
 
     @property
     def bound_port(self) -> int:
@@ -159,7 +281,7 @@ class SQLiteRpcServer:
         conn.execute(f"PRAGMA busy_timeout = {int(self.config.busy_timeout_ms)}")
         return conn
 
-    def _create_session(self) -> _Session:
+    def _create_session(self) -> _SessionWorker:
         with self._sessions_lock:
             if len(self._sessions) >= self.config.max_connections:
                 from sqlite_rpc.errors import TooManyConnections
@@ -169,30 +291,31 @@ class SQLiteRpcServer:
                     f"(max_connections={self.config.max_connections})"
                 )
             session_id = uuid.uuid4().hex
-            session = _Session(session_id=session_id, conn=self._open_connection())
-            self._sessions[session_id] = session
-            return session
+            worker = _SessionWorker(
+                session_id=session_id,
+                conn=self._open_connection(),
+                command_timeout=self.config.worker_command_timeout_seconds,
+            )
+            self._sessions[session_id] = worker
+            return worker
 
-    def _get_session(self, session_id: str) -> _Session | None:
+    def _get_session(self, session_id: str) -> _SessionWorker | None:
         with self._sessions_lock:
             return self._sessions.get(session_id)
 
     def _drop_session(self, session_id: str) -> None:
         with self._sessions_lock:
-            session = self._sessions.pop(session_id, None)
-        if session is not None:
-            try:
-                session.conn.close()  # rolls back any uncommitted txn
-            except sqlite3.Error:
-                logger.exception("error closing session %s", session_id)
+            worker = self._sessions.pop(session_id, None)
+        if worker is not None:
+            worker.close()
 
     def _reap_idle_sessions_loop(self) -> None:
         while not self._stop_event.wait(timeout=1.0):
             now = time.monotonic()
             expired = []
             with self._sessions_lock:
-                for sid, session in self._sessions.items():
-                    if now - session.last_active > self.config.idle_timeout_seconds:
+                for sid, worker in self._sessions.items():
+                    if now - worker.last_active > self.config.idle_timeout_seconds:
                         expired.append(sid)
             for sid in expired:
                 logger.info("reaping idle session %s (lease expired)", sid)
@@ -208,12 +331,10 @@ class SQLiteRpcServer:
     def handle_frame(self, frame: Frame) -> Frame:
         from sqlite_rpc.errors import (
             AuthenticationError,
-            BusyError,
             ConnectionExpired,
             ConstraintError,
-            ProtocolIncompatible,
             RestrictedOperation,
-            SqlError,
+            TooManyConnections,
         )
 
         if frame.protocol_version != protocol.PROTOCOL_VERSION:
@@ -233,19 +354,20 @@ class SQLiteRpcServer:
             if op == "connect":
                 if not self._authenticate(frame.payload):
                     raise AuthenticationError("invalid or missing auth_token")
-                session = self._create_session()
-                return Frame(kind="ok", payload={"session_id": session.session_id})
+                worker = self._create_session()
+                return Frame(kind="ok", payload={"session_id": worker.session_id})
 
             session_id = frame.payload.get("session_id")
-            session = self._get_session(session_id) if session_id else None
-            if session is None:
+            worker = self._get_session(session_id) if session_id else None
+            if worker is None:
                 raise ConnectionExpired(
                     f"session {session_id!r} is not open (expired, closed, or never existed)"
                 )
-            with session.lock:
-                session.last_active = time.monotonic()
-                return self._dispatch_session_op(session, op, frame.payload)
+            worker.last_active = time.monotonic()
+            return self._dispatch_session_op(worker, op, frame.payload)
 
+        except TooManyConnections as exc:
+            return Frame(kind="error", payload={"error_type": "TooManyConnections", "message": str(exc)})
         except RestrictedOperation as exc:
             return Frame(kind="error", payload={"error_type": "RestrictedOperation", "message": str(exc)})
         except ConnectionExpired as exc:
@@ -272,52 +394,74 @@ class SQLiteRpcServer:
                 kind="error",
                 payload={"error_type": "SqlError", "message": str(exc), "sqlite_exception": type(exc).__name__},
             )
+        except TimeoutError as exc:
+            return Frame(kind="error", payload={"error_type": "ConnectionExpired", "message": str(exc)})
 
-    def _dispatch_session_op(self, session: _Session, op: str, payload: dict) -> Frame:
+    def _dispatch_session_op(self, worker: _SessionWorker, op: str, payload: dict) -> Frame:
         if op == "execute":
-            return self._op_execute(session, payload)
+            return worker.call(lambda: self._op_execute(worker, payload))
         if op == "executemany":
-            return self._op_executemany(session, payload)
+            return worker.call(lambda: self._op_executemany(worker, payload))
         if op == "fetch":
-            return self._op_fetch(session, payload)
+            return worker.call(lambda: self._op_fetch(worker, payload))
         if op == "commit":
-            session.conn.commit()
-            session.in_transaction_since = None
-            return Frame(kind="ok", payload={})
+            def _commit():
+                worker.conn.commit()
+                worker.in_transaction_since = None
+                return Frame(kind="ok", payload={})
+            return worker.call(_commit)
         if op == "rollback":
-            session.conn.rollback()
-            session.in_transaction_since = None
-            return Frame(kind="ok", payload={})
+            def _rollback():
+                worker.conn.rollback()
+                worker.in_transaction_since = None
+                return Frame(kind="ok", payload={})
+            return worker.call(_rollback)
         if op == "close":
-            self._drop_session(session.session_id)
+            self._drop_session(worker.session_id)
             return Frame(kind="ok", payload={})
         if op == "ping":
             return Frame(kind="ok", payload={"alive": True})
         raise ValueError(f"unknown op {op!r}")
 
-    def _op_execute(self, session: _Session, payload: dict) -> Frame:
+    # -- operations run INSIDE a session's worker thread ------------------
+    # Everything below this point executes only via worker.call(), i.e.
+    # always on that session's own dedicated thread. Never call these
+    # directly from a request-handling or reaper thread.
+
+    def _ensure_write_transaction(self, worker: _SessionWorker, sql: str) -> None:
+        """Open an explicit transaction before a DML/DDL statement if one
+        is not already open, so a later rollback() can undo it (SR-04).
+
+        sqlite3 with isolation_level=None disables its own implicit
+        transaction management entirely - every statement would otherwise
+        run in autocommit mode, including INSERT/UPDATE/DELETE, which is
+        exactly the bug this fixes: without this, a plain INSERT commits
+        itself immediately and rollback() has nothing to undo.
+        """
+        if worker.conn.in_transaction:
+            return
+        if _DML_PREFIX_PATTERN.match(sql) or _DDL_PREFIX_PATTERN.match(sql):
+            worker.conn.execute("BEGIN IMMEDIATE")
+            worker.in_transaction_since = time.monotonic()
+
+    def _op_execute(self, worker: _SessionWorker, payload: dict) -> Frame:
         sql = payload["sql"]
         _check_restricted(sql)
         params = protocol.decode_params(payload.get("params"))
         cursor_id = payload.get("cursor_id") or uuid.uuid4().hex
-        cur = session.cursors.get(cursor_id)
+        cur = worker.cursors.get(cursor_id)
         if cur is None:
-            cur = session.conn.cursor()
-            session.cursors[cursor_id] = cur
-        if session.conn.in_transaction is False and not sql.strip().upper().startswith(
-            ("BEGIN", "COMMIT", "ROLLBACK")
-        ):
-            # Native autocommit=off (isolation_level=None) means SQLite
-            # opens an implicit transaction on the first DML automatically;
-            # we don't force an explicit BEGIN here to keep native
-            # autocommit semantics for plain statements (SR-04).
-            pass
+            cur = worker.conn.cursor()
+            worker.cursors[cursor_id] = cur
+
+        self._ensure_write_transaction(worker, sql)
+
         if params is None:
             cur.execute(sql)
         else:
             cur.execute(sql, params)
-        if session.conn.in_transaction:
-            session.in_transaction_since = session.in_transaction_since or time.monotonic()
+        if worker.conn.in_transaction:
+            worker.in_transaction_since = worker.in_transaction_since or time.monotonic()
         description = (
             [col[0] for col in cur.description] if cur.description else None
         )
@@ -331,24 +475,27 @@ class SQLiteRpcServer:
             },
         )
 
-    def _op_executemany(self, session: _Session, payload: dict) -> Frame:
+    def _op_executemany(self, worker: _SessionWorker, payload: dict) -> Frame:
         sql = payload["sql"]
         _check_restricted(sql)
         seq_of_params = [protocol.decode_params(p) for p in payload.get("seq_of_params", [])]
         cursor_id = payload.get("cursor_id") or uuid.uuid4().hex
-        cur = session.cursors.get(cursor_id)
+        cur = worker.cursors.get(cursor_id)
         if cur is None:
-            cur = session.conn.cursor()
-            session.cursors[cursor_id] = cur
+            cur = worker.conn.cursor()
+            worker.cursors[cursor_id] = cur
+
+        self._ensure_write_transaction(worker, sql)
+
         cur.executemany(sql, seq_of_params)
-        if session.conn.in_transaction:
-            session.in_transaction_since = session.in_transaction_since or time.monotonic()
+        if worker.conn.in_transaction:
+            worker.in_transaction_since = worker.in_transaction_since or time.monotonic()
         return Frame(kind="ok", payload={"cursor_id": cursor_id, "rowcount": cur.rowcount})
 
-    def _op_fetch(self, session: _Session, payload: dict) -> Frame:
+    def _op_fetch(self, worker: _SessionWorker, payload: dict) -> Frame:
         cursor_id = payload["cursor_id"]
         mode = payload.get("mode", "one")
-        cur = session.cursors.get(cursor_id)
+        cur = worker.cursors.get(cursor_id)
         if cur is None:
             raise ValueError(f"unknown cursor_id {cursor_id!r} (not opened on this session)")
         if mode == "one":

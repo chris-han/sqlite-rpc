@@ -39,6 +39,7 @@ outside the pytest process boundary.
 from __future__ import annotations
 
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -60,6 +61,7 @@ def _free_port() -> int:
 def test_separate_process_client_can_write_and_read_back(tmp_path):
     db_path = tmp_path / "crosshost.db"
     port = _free_port()
+    sqlite3.connect(str(db_path)).close()  # SR-02: server refuses a missing file
     config = ServerConfig(database=str(db_path), bind_port=port)
     srv = SQLiteRpcServer(config)
     srv.start()

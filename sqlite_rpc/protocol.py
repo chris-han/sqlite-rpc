@@ -134,10 +134,16 @@ class Frame:
 
     @classmethod
     def from_json_obj(cls, obj: dict) -> "Frame":
+        # protocol_version has no default here: a peer that omits it is
+        # speaking something this wire format cannot identify, and
+        # defaulting it to "whatever version we are" would silently mask
+        # a real incompatibility instead of surfacing it (SR-08). Use a
+        # value no real sender would send (0) so the version-mismatch
+        # check downstream reliably raises ProtocolIncompatible for it.
         return cls(
             kind=obj["kind"],
             payload=obj.get("payload", {}),
-            protocol_version=obj.get("protocol_version", PROTOCOL_VERSION),
+            protocol_version=obj.get("protocol_version", 0),
         )
 
 
