@@ -280,6 +280,12 @@ _PRAGMA_BARE_ACTION_PATTERN = re.compile(
 # treat it as read-only; otherwise fall through to "treat as a write".
 _WITH_PREFIX_PATTERN = re.compile(rf"^{_SQL_LEADING_TRIVIA}WITH\b", re.IGNORECASE | re.DOTALL)
 _WRITE_KEYWORD_PATTERN = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
+# As with native sqlite3, an explicit BEGIN owns the transaction and
+# schema DDL outside one does not silently open a write transaction.
+_NO_IMPLICIT_BEGIN_PATTERN = re.compile(
+    rf"^{_SQL_LEADING_TRIVIA}(?:BEGIN|CREATE|ALTER|DROP)\b", re.IGNORECASE
+)
+
 
 
 def _is_read_only_statement(sql: str) -> bool:
@@ -692,6 +698,10 @@ class SQLiteRpcServer:
             return worker.call(lambda: self._op_executemany(worker, payload))
         if op == "fetch":
             return worker.call(lambda: self._op_fetch(worker, payload))
+        if op == "in_transaction":
+            return worker.call(lambda: Frame(
+                kind="ok", payload={"in_transaction": worker.conn.in_transaction}
+            ))
         if op == "commit":
             def _commit():
                 worker.conn.commit()
@@ -732,7 +742,7 @@ class SQLiteRpcServer:
         """
         if worker.conn.in_transaction:
             return
-        if not _is_read_only_statement(sql):
+        if not (_is_read_only_statement(sql) or _NO_IMPLICIT_BEGIN_PATTERN.match(sql)):
             worker.conn.execute("BEGIN DEFERRED")
             worker.in_transaction_since = time.monotonic()
 
@@ -754,6 +764,8 @@ class SQLiteRpcServer:
             cur.execute(sql, params)
         if worker.conn.in_transaction:
             worker.in_transaction_since = worker.in_transaction_since or time.monotonic()
+        else:
+            worker.in_transaction_since = None
         description = (
             [col[0] for col in cur.description] if cur.description else None
         )

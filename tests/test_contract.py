@@ -66,6 +66,25 @@ def test_connect_execute_fetch_roundtrip(server):
         assert row == ("alice", 3.5, b"\x00\x01\xff", 1)
 
 
+def test_store_style_sqlite_connection_and_explicit_transaction(server):
+    with sqlite_rpc.connect(_url(server)) as conn:
+        conn.execute("CREATE TABLE store_contract (v TEXT)")
+        assert not conn.in_transaction
+        conn.execute("BEGIN IMMEDIATE")
+        assert conn.in_transaction
+        conn.execute("INSERT INTO store_contract (v) VALUES (?)", ("temporary",))
+        assert conn.execute("SELECT v FROM store_contract").fetchone() == ("temporary",)
+        conn.rollback()
+        assert not conn.in_transaction
+        assert conn.execute("SELECT v FROM store_contract").fetchall() == []
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO store_contract VALUES ('retained')")
+        conn.commit()
+        assert not conn.in_transaction
+    with sqlite_rpc.connect(_url(server)) as reopened:
+        assert reopened.execute("SELECT v FROM store_contract").fetchall() == [("retained",)]
+
+
 def test_null_type_fidelity(server):
     with sqlite_rpc.connect(_url(server)) as conn:
         cur = conn.cursor()

@@ -159,6 +159,14 @@ class Connection:
     def cursor(self) -> "Cursor":
         return Cursor(self)
 
+    def execute(self, sql: str, params: Any = None) -> "Cursor":
+        return self.cursor().execute(sql, params)
+
+    @property
+    def in_transaction(self) -> bool:
+        response = self._session_request("in_transaction")
+        return response.payload["in_transaction"]
+
     def commit(self) -> None:
         self._session_request("commit")
 
