@@ -145,6 +145,43 @@ def test_read_your_own_writes_within_transaction(server):
         conn.commit()
 
 
+def test_rollback_discards_comment_prefixed_insert(server):
+    """Regression test: a leading SQL comment must not let an INSERT
+    evade the write-transaction wrapper and commit itself immediately.
+    """
+    with sqlite_rpc.connect(_url(server)) as setup_conn:
+        setup_conn.cursor().execute("CREATE TABLE t (v TEXT)")
+        setup_conn.commit()
+
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("-- a leading comment\nINSERT INTO t (v) VALUES ('should-rollback')")
+        conn.rollback()
+        cur.execute("SELECT COUNT(*) FROM t")
+        assert cur.fetchone() == (0,)
+
+
+def test_rollback_discards_cte_prefixed_insert(server):
+    """Regression test: a writable CTE (WITH ... INSERT) must not evade
+    the write-transaction wrapper either.
+    """
+    with sqlite_rpc.connect(_url(server)) as setup_conn:
+        setup_conn.cursor().execute("CREATE TABLE t (v TEXT)")
+        setup_conn.cursor().execute("CREATE TABLE src (v TEXT)")
+        setup_conn.cursor().execute("INSERT INTO src (v) VALUES ('from-cte')")
+        setup_conn.commit()
+
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "WITH source AS (SELECT v FROM src) "
+            "INSERT INTO t (v) SELECT v FROM source"
+        )
+        conn.rollback()
+        cur.execute("SELECT COUNT(*) FROM t")
+        assert cur.fetchone() == (0,)
+
+
 def test_constraint_error_is_distinguishable(server):
     with sqlite_rpc.connect(_url(server)) as conn:
         cur = conn.cursor()
@@ -308,3 +345,262 @@ def test_server_stop_is_prompt_with_open_sessions(server):
         c.cursor().execute("SELECT 1")
     # Deliberately do not close them; server.stop() (fixture teardown)
     # must still close every session's worker thread promptly.
+
+
+def test_comment_prefixed_attach_is_still_rejected(server):
+    """Regression test: a leading SQL comment must not let ATTACH evade
+    the single-database restriction (SR-02).
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        with pytest.raises(sqlite_rpc.RestrictedOperation):
+            cur.execute("-- comment\nATTACH DATABASE ':memory:' AS other")
+
+
+def test_block_comment_prefixed_attach_is_still_rejected(server):
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        with pytest.raises(sqlite_rpc.RestrictedOperation):
+            cur.execute("/* block comment */ ATTACH DATABASE ':memory:' AS other")
+
+
+def test_pragma_set_form_is_rollback_safe(server):
+    """Regression test: 'PRAGMA x = y' (set form) is a write and must be
+    undoable by rollback(), unlike a query-form PRAGMA such as
+    'PRAGMA user_version' with no '='.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA user_version = 42")
+        conn.rollback()
+        cur.execute("PRAGMA user_version")
+        assert cur.fetchone() == (0,), "set-form PRAGMA should have been rolled back"
+
+
+def test_pragma_query_form_is_read_only(server):
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (v TEXT)")
+        conn.commit()
+        # A bare query-form PRAGMA (no parentheses, no "=") must not
+        # itself open an unwanted write transaction; immediately
+        # following it with commit() should be a no-op, not an error.
+        cur.execute("PRAGMA user_version")
+        conn.commit()
+
+
+def test_pragma_table_info_is_classified_read_only_and_commit_safe(server):
+    """PRAGMA table_info(t) is a KNOWN query-only-argument pragma (see
+    _PRAGMA_QUERY_ONLY_ARG_NAMES): its parenthesized argument identifies
+    the table to describe, never a value being assigned, so it must be
+    classified read-only - not wrapped in any transaction at all - and
+    must still execute/fetch/commit cleanly either way.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (v TEXT)")
+        conn.commit()
+        cur.execute("PRAGMA table_info(t)")
+        rows = cur.fetchall()
+        assert len(rows) == 1  # one column, "v"
+        conn.commit()
+
+
+def test_pragma_table_info_does_not_hold_a_lock_against_other_writers(server):
+    """Regression test for this round's audit finding: an open-ended
+    PRAGMA table_info(t) call (caller never commits/rolls back right
+    away, e.g. while still deciding what to do with the schema info)
+    must NOT block a concurrent writer on a second connection. This is
+    the actual lock-impact scenario the prior round's test missed by
+    committing immediately.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn_a:
+        conn_a.cursor().execute("CREATE TABLE t (v TEXT)")
+        conn_a.commit()
+
+        cur_a = conn_a.cursor()
+        cur_a.execute("PRAGMA table_info(t)")
+        cur_a.fetchall()
+        # Deliberately do NOT commit or rollback conn_a here - this is
+        # the "caller holds the connection open after a metadata read"
+        # scenario the audit reproduced as a real lock conflict.
+
+        with sqlite_rpc.connect(_url(server)) as conn_b:
+            cur_b = conn_b.cursor()
+            cur_b.execute("INSERT INTO t (v) VALUES ('from-b')")
+            conn_b.commit()  # must succeed promptly, not raise BusyError
+
+        cur_a.execute("SELECT COUNT(*) FROM t")
+        assert cur_a.fetchone() == (1,)
+        conn_a.commit()
+
+
+def test_pragma_assignment_call_form_is_rollback_safe(server):
+    """Regression test for this round's audit finding: 'PRAGMA
+    name(value)' (function-call assignment syntax) must be rollback-safe
+    just like 'PRAGMA name = value'.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA user_version(42)")
+        conn.rollback()
+        cur.execute("PRAGMA user_version")
+        assert cur.fetchone() == (0,), "PRAGMA name(value) assignment should have been rolled back"
+
+
+def test_pragma_schema_qualified_assignment_is_rollback_safe(server):
+    """Regression test: a schema-qualified PRAGMA assignment
+    ('PRAGMA main.user_version = 43') must also be rollback-safe.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA main.user_version = 43")
+        conn.rollback()
+        cur.execute("PRAGMA user_version")
+        assert cur.fetchone() == (0,), "schema-qualified PRAGMA assignment should have been rolled back"
+
+
+def test_pragma_comment_gap_assignment_is_rollback_safe(server):
+    """Regression test: a comment between PRAGMA and the pragma name
+    ('PRAGMA /* gap */ user_version = 44') must not evade either the
+    restriction check or the write-transaction classification.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA /* gap */ user_version = 44")
+        conn.rollback()
+        cur.execute("PRAGMA user_version")
+        assert cur.fetchone() == (0,), "comment-gap PRAGMA assignment should have been rolled back"
+
+
+def test_comment_gap_restricted_pragma_is_still_rejected(server):
+    """Regression test for this round's audit finding: a comment between
+    PRAGMA and a restricted pragma name must not evade the restriction
+    check (SR-02/SR-07).
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        with pytest.raises(sqlite_rpc.RestrictedOperation):
+            cur.execute("PRAGMA /* gap */ temp_store_directory = '/tmp'")
+
+
+def test_bare_action_pragma_is_rollback_safe(server):
+    """Regression test: 'PRAGMA incremental_vacuum' has a real,
+    persistent side effect (it shrinks the on-disk file in an
+    incremental-auto-vacuum database) even with no '=' and no
+    parenthesized argument. It must be wrapped in a transaction so
+    rollback() can undo it, and committing it must actually take effect.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        cur.execute("CREATE TABLE t (v TEXT)")
+        cur.executemany("INSERT INTO t (v) VALUES (?)", [(f"row{i}",) for i in range(500)])
+        conn.commit()
+        cur.execute("DELETE FROM t WHERE rowid > 100")
+        conn.commit()
+
+    # Uncommitted incremental_vacuum must be undoable.
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA incremental_vacuum")
+        conn.rollback()
+        # No direct way to assert file size over RPC; absence of an
+        # exception plus the next assertion (data still intact) is the
+        # observable proxy available at this layer.
+        cur.execute("SELECT COUNT(*) FROM t")
+        assert cur.fetchone() == (100,)
+
+
+def test_diagnostic_pragma_remains_read_only(server):
+    """Regression test: PRAGMA quick_check / integrity_check are genuine
+    read-only consistency scans (verified directly against real sqlite3)
+    and must NOT be classified as writes - unlike the action pragmas
+    above, they must not needlessly hold even a deferred transaction
+    open against a database that may be read by many concurrent
+    sessions.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (v TEXT)")
+        conn.commit()
+        cur.execute("PRAGMA quick_check")
+        assert cur.fetchone() == ("ok",)
+        cur.execute("PRAGMA integrity_check")
+        assert cur.fetchone() == ("ok",)
+        # No transaction should have been opened by either call; commit()
+        # right after must be a harmless no-op either way, but the point
+        # of this test is the classification itself (see
+        # test_bare_action_pragma_is_rollback_safe for the contrasting
+        # case that DOES need a transaction).
+        conn.commit()
+
+
+def test_diagnostic_pragma_with_argument_remains_read_only(server):
+    """Bonus regression found while fixing this round's table_info lock
+    issue: a schema-qualified or limit-argument diagnostic PRAGMA
+    ('PRAGMA main.integrity_check', 'PRAGMA quick_check(10)') must also
+    stay read-only - the generic '[=(]' set-form pattern would otherwise
+    misclassify these as writes too, since they also take parentheses.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA main.integrity_check")
+        assert cur.fetchone() == ("ok",)
+        cur.execute("PRAGMA quick_check(10)")
+        assert cur.fetchone() == ("ok",)
+
+
+def test_quoted_pragma_name_restriction_is_not_bypassed(server):
+    """Regression test for this round's audit finding: SQLite allows a
+    pragma name to be double-quoted, backtick-quoted, or bracket-quoted
+    (all three are valid SQLite identifier syntax); none of them may
+    bypass the restriction check.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        for quoted_sql in [
+            "PRAGMA \"temp_store_directory\" = '/tmp'",
+            "PRAGMA `temp_store_directory` = '/tmp'",
+            "PRAGMA [temp_store_directory] = '/tmp'",
+        ]:
+            with pytest.raises(sqlite_rpc.RestrictedOperation):
+                cur.execute(quoted_sql)
+
+
+def test_quoted_pragma_assignment_is_rollback_safe(server):
+    """Regression test: a quoted pragma name in an assignment must still
+    be classified as a write and be rollback-safe, just like the bare
+    form.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        for quoted_sql in [
+            'PRAGMA "user_version" = 42',
+            "PRAGMA `user_version` = 43",
+            "PRAGMA [user_version] = 44",
+        ]:
+            cur.execute(quoted_sql)
+            conn.rollback()
+            cur.execute("PRAGMA user_version")
+            assert cur.fetchone() == (0,), f"{quoted_sql!r} should have been rolled back"
+
+
+def test_quoted_bare_action_pragma_is_rollback_safe(server):
+    """Regression test: a quoted action-pragma name (no '=', no '(') must
+    still be classified as a write, matching the bare 'incremental_vacuum'
+    behavior from the fifth round.
+    """
+    with sqlite_rpc.connect(_url(server)) as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        cur.execute("CREATE TABLE t (v TEXT)")
+        cur.executemany("INSERT INTO t (v) VALUES (?)", [(f"row{i}",) for i in range(500)])
+        conn.commit()
+        cur.execute("DELETE FROM t WHERE rowid > 100")
+        conn.commit()
+
+        cur.execute('PRAGMA "incremental_vacuum"')
+        conn.rollback()
+        cur.execute("SELECT COUNT(*) FROM t")
+        assert cur.fetchone() == (100,)

@@ -127,6 +127,17 @@ class Connection:
                 f"timed out waiting for server response to op={frame.payload.get('op')!r}"
             ) from exc
         except (ConnectionError, OSError) as exc:
+            if is_commit:
+                # The request was sent; whether the server committed
+                # before the connection dropped (vs. never received it at
+                # all) cannot be told apart from a reset alone. Treat this
+                # exactly like a commit timeout: uncertain, not failed and
+                # not confirmed (SR-08).
+                raise UncertainCommit(
+                    f"connection lost while awaiting the server's response to "
+                    f"COMMIT; its outcome is unknown - reconnect and read "
+                    f"application state before deciding whether to retry: {exc}"
+                ) from exc
             raise Unreachable(f"lost connection to sqlite-rpc server: {exc}") from exc
         if response.protocol_version != protocol.PROTOCOL_VERSION:
             raise ProtocolIncompatible(

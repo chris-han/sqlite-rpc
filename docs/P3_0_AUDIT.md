@@ -1,6 +1,12 @@
 # P3.0 — Reuse and Contract Audit
 
-Date: 2026-12-19. Scope: [Plan 3 work package P3.0](../../2026-12-19-semantier-core-local-shared-access-v1.md).
+Date: 2026-12-19. Scope: Plan 3 work package P3.0, from the governing plan
+document `2026-12-19-semantier-core-local-shared-access-v1.md`. That plan
+(and the product specification it implements) live in the Semantier
+workspace that produced them, not in this standalone `sqlite-rpc`
+repository — they are referenced here by name only. A checkout of this
+repository on its own will not contain those files; that is expected, not
+a broken link.
 
 ## Existing Semantier SQLite adapter
 

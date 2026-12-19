@@ -8,6 +8,7 @@ side doing cross-filesystem database I/O (no `/mnt/c/...` database access
 from WSL, no UNC-path database access from Windows) and without shelling out
 to `wsl.exe` per request.
 
+No dependency on Semantier, Livingware, Hermes, Core service, or Governance.
 Zero third-party dependencies — stdlib only (`sqlite3`, `socketserver`,
 `socket`, `json`, `threading`).
 

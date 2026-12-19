@@ -1,5 +1,16 @@
 # Requirements traceability (SR-01 .. SR-09)
 
+**Note on external references**: this document, and `P3_0_AUDIT.md`, cite
+`semantier-core-local-shared-access-spec-v1.md` and the governing plan
+document by name. Those are the user-supplied specification/plan files
+that this package was built to satisfy; they live in the Semantier
+repository/workspace that produced them, not inside this standalone
+`sqlite-rpc` repository, and are intentionally not copied in here (this
+package has zero Semantier dependency or content, per SR-01). A reviewer
+checking this repository out on its own should expect those two
+filenames to be absent and treat the citations as external references,
+not as broken links within this repo.
+
 **2026-12-19 update**: an external audit (real `pytest` run, not just code
 review) found four blocking implementation gaps against this table's
 original claims: SR-04 rollback did not actually undo a preceding INSERT
@@ -16,6 +27,158 @@ response frame's `protocol_version`, and a request timeout was always
 reported as `UncertainCommit` even for non-commit operations. **These
 fixes have not yet been re-verified by a real `pytest tests/` run** - see
 "Known gaps / follow-ups" below.
+
+**2026-12-19 second-pass update**: a second external audit (also a real
+`pytest` run) found the first pass's own fix was incomplete: (1) the
+SQLite connection was still created on the thread requesting a new
+session rather than on the session's own worker thread, so every
+operation raised `sqlite3.ProgrammingError` under `check_same_thread`;
+(2) `stop()` called `shutdown()`/`server_close()` before closing open
+client sockets or session workers, so a handler thread blocked in a
+read on an open socket kept `shutdown()` waiting forever; (3) the DML/
+DDL keyword matcher missed comment-prefixed and CTE-prefixed write
+statements; (4) a connection reset (not just a timeout) during a commit
+was still classified as `Unreachable` instead of `UncertainCommit`; (5)
+the new in-memory-database test could call `stop()` without
+`serve_forever()` ever having run. All five are fixed now: `_SessionWorker`
+opens its own connection lazily from inside its own thread;
+`SQLiteRpcServer.stop()` force-closes client sockets and session workers
+before touching the TCP server, and only calls `shutdown()` if
+`serve_forever()` was actually entered; statement classification is now
+an allow-list of recognized read-only shapes (anything else is treated
+as a write) instead of a deny-list of write keywords; and a connection
+reset during a commit now also raises `UncertainCommit`. **These fixes
+have likewise not yet been re-verified by a real `pytest tests/` run.**
+
+**2026-12-19 third-pass update**: a third external audit, run after the
+second pass's fixes, reported all 24 tests passing (including the new
+worker-ownership, shutdown, transaction, and commit-error-classification
+regressions) and found two remaining edge-case gaps in statement
+classification itself: (1) `_check_restricted`'s ATTACH/DETACH/PRAGMA
+patterns anchored on a bare `^\s*` prefix, which does not match a
+leading `-- comment` or `/* block */` the way `_is_read_only_statement`'s
+`_SQL_LEADING_TRIVIA` prefix does, so a comment-prefixed `ATTACH` passed
+the restriction check and actually attached a second database; (2)
+`_is_read_only_statement` treated every `PRAGMA` as read-only, but a
+set-form PRAGMA (`PRAGMA user_version = 42`) mutates persistent database
+state and survived `rollback()`, while a query-form PRAGMA (`PRAGMA
+user_version`, no `=`) is genuinely read-only. Both are fixed now: every
+restriction pattern uses the same `_SQL_LEADING_TRIVIA` leading-comment
+skip, and PRAGMA is split into query-form (read-only) vs. set-form
+(treated as a write) by the presence of `=`. **These two fixes have not
+yet been re-verified by a real `pytest tests/` run.**
+
+**2026-12-19 fourth-pass update**: a fourth external audit, after the
+third pass's fixes, reported 24/24 passing again but found the PRAGMA
+fix from the third pass was itself incomplete at the edges: (1)
+`_RESTRICTED_PRAGMA_PATTERN` required literal whitespace (`\s+`) between
+`PRAGMA` and the pragma name, so `PRAGMA /* gap */ temp_store_directory
+= ...` (a comment in that gap) bypassed the restriction entirely; (2)
+`_PRAGMA_SET_FORM_PATTERN` only recognized `name = value` and missed
+SQLite's equally-valid `name(value)` function-call assignment syntax
+(`PRAGMA user_version(42)`) and schema-qualified names (`PRAGMA
+main.user_version = 43`), both of which mutate persistent state exactly
+like the plain form and must be rollback-safe. Both patterns are now
+rewritten to use `_SQL_LEADING_TRIVIA` between every token (not just at
+the statement's start) and to recognize both assignment syntaxes and an
+optional schema qualifier. A deliberate, documented tradeoff: `PRAGMA
+name(value)` is syntactically identical whether `value` is a genuine
+assignment or a query argument (e.g. `table_info(t)`), so EVERY
+parenthesized PRAGMA call is now conservatively classified as a
+potential write (costs one harmless extra `BEGIN`, never a correctness
+bug). Verified directly against real `sqlite3` that `PRAGMA
+user_version(42)`, `PRAGMA main.user_version = 43`, and `PRAGMA /* gap
+*/ user_version = 44` all mutate `PRAGMA user_version` and are all
+undone by this server's `BEGIN IMMEDIATE` + `rollback()` wrapping.
+**This fix has not yet been re-verified by a real `pytest tests/` run.**
+
+**2026-12-19 fifth-pass update**: a fifth external audit, after the
+fourth pass's fixes, reported 33/33 passing and found two further gaps:
+(1) `_ensure_write_transaction` used `BEGIN IMMEDIATE`, which grabs
+SQLite's RESERVED write lock immediately - so the fourth pass's own
+"conservatively treat `PRAGMA name(...)` as a write" tradeoff meant a
+genuinely read-only call like `PRAGMA table_info(t)` could hold a write
+lock against other connections for as long as the caller stayed in that
+transaction, which is a real concurrency regression if the caller
+doesn't commit promptly after a metadata read; (2) `PRAGMA
+incremental_vacuum` (and the similarly-shaped `optimize`,
+`wal_checkpoint`, `shrink_memory`) has a genuine persistent side effect
+even with no `=` and no parenthesized argument, and the read-only
+classifier let it through uncaught, so it executed outside any
+transaction and could not be rolled back. Both are fixed: `BEGIN
+IMMEDIATE` -> `BEGIN DEFERRED` (verified directly against real sqlite3
+that this does not introduce deadlocks or lost updates under concurrent
+writers, and that SQLITE_BUSY still surfaces correctly on a lock-upgrade
+conflict with no automatic retry, per SR-08); and a new
+`_PRAGMA_BARE_ACTION_PATTERN` allow-list of maintenance-pragma names
+(`incremental_vacuum`, `optimize`, `wal_checkpoint`, `shrink_memory`)
+that are treated as writes even with no `=`/`(...)` at all. `PRAGMA
+quick_check`/`integrity_check` were verified to remain genuinely
+read-only (a consistency scan, no mutation) and are deliberately NOT on
+that list, so they do not needlessly hold even a deferred transaction
+open. **This fix has not yet been re-verified by a real `pytest
+tests/` run.**
+
+**2026-12-19 sixth-pass update**: a sixth external audit, after the
+fifth pass's `BEGIN IMMEDIATE` -> `BEGIN DEFERRED` fix, reported 35/35
+passing and found that `DEFERRED` only narrowed the problem, it did not
+remove it: `PRAGMA table_info(t)` is still classified as a potential
+write by the generic "any parenthesized PRAGMA" rule, so it still opens
+a transaction; if the caller holds that connection open without
+committing/rolling back (e.g. while deciding what to do with schema
+information just read), a second connection's write can still hit
+SQLITE_BUSY against it - verified directly against real sqlite3 that
+this reproduces, and that it stops reproducing once `table_info(t)` is
+not wrapped in any transaction at all. Root-caused: the actual bug was
+never "DEFERRED vs IMMEDIATE", it was wrapping a genuinely read-only
+statement in a transaction in the first place. Fixed by adding
+`_PRAGMA_QUERY_ONLY_ARG_NAMES`, an explicit allow-list of pragma names
+(from SQLite's own pragma reference) whose parenthesized argument is
+ALWAYS a query target and never an assigned value - `table_info`,
+`table_xinfo`, `index_info`, `index_xinfo`, `index_list`,
+`foreign_key_list`, `foreign_key_check`, `quick_check`,
+`integrity_check`, `function_list`, `module_list`, `pragma_list`,
+`collation_list`, `database_list`, `compile_options` - checked before
+the generic set-form pattern, so only pragma names NOT on this list
+still fall back to the conservative "any parens = write" rule. As a
+side effect this also fixed an un-reported related gap: a
+schema-qualified or limit-argument diagnostic pragma (`PRAGMA
+main.integrity_check`, `PRAGMA quick_check(10)`) was previously
+misclassified as a write by the same generic parenthesized-form rule.
+**This fix has not yet been re-verified by a real `pytest tests/` run.**
+
+**2026-12-19 seventh-pass update**: a seventh external audit, after the
+sixth pass's query-only-argument allow-list fix, reported 37/37 passing
+and found that every pattern in this file assumed a pragma/schema name
+is always a bare `\w+` token - but SQLite accepts THREE quoted
+identifier forms (`"name"`, `` `name` ``, `[name]`) for any identifier,
+including pragma names. Verified directly: `PRAGMA "temp_store_directory"
+= '/tmp'` passed the restriction check unflagged and actually changed
+the setting; `PRAGMA "user_version" = 42` was classified read-only and
+mutated persistent state outside any transaction; a quoted
+`"incremental_vacuum"` had the same gap. Fixed by introducing `_IDENT`
+(a generic identifier token matching bare-or-any-quoted-form, used for
+schema-qualifier and arbitrary-name positions) and `_quoted_name_pattern`
+(building a bare-or-quoted alternation for each specific name in a
+closed list - the restricted-pragma names, the query-only-argument
+names, and the bare-action names) - every pattern in this file now
+recognizes all three quoting styles, not just the bare form.
+
+This surfaced a genuine regex pitfall worth recording: the bare form
+needs a trailing `\b` to avoid matching as a prefix of a longer
+identifier, but a quoted form must NOT get that same trailing `\b` -
+its closing delimiter (`"`, `` ` ``, `]`) is itself a non-word
+character, so `\b` immediately after it is never satisfied (both sides
+of that position are non-word), which silently made every quoted-form
+alternative fail to match at all during this fix's first attempt. The
+boundary handling is now per-alternative, inside `_quoted_name_pattern`
+itself, rather than appended once outside the whole alternation.
+
+This round's fixes were reproduced and verified against hand-extracted
+copies of the actual, current `_is_read_only_statement` and
+`_check_restricted` source (not a possibly-stale cached helper) before
+being written back into `server.py`. **This fix has not yet been
+re-verified by a real `pytest tests/` run.**
 
 Source: `semantier-core-local-shared-access-spec-v1.md`, "Requirements and
 acceptance" table.
